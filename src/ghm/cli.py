@@ -323,7 +323,7 @@ def quota_lines(items: list[dict], plan: str | None, year: int, month: int) -> l
 
     reset = datetime(year + month // 12, month % 12 + 1, 1)
     return [
-        f"[bold]Included in {plan} plan[/] [dim](resets {reset:%-d %b %Y})[/]",
+        f"[bold]Included in {plan} plan[/] [dim](resets {reset.day} {reset:%b %Y})[/]",
         line("Minutes", f"{minutes:,.0f} / {included_min:,} min", minutes / included_min, "Windows ×2, macOS ×10"),
         line("Storage", f"{gbh:,.1f} / {month_gbh:,.1f} GB-h", gbh / month_gbh,
              f"= {included_gb:g} GB held all month · artifacts + packages"),
