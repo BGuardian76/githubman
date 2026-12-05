@@ -1,4 +1,4 @@
-"""ghm: manage GitHub packages, Actions artifacts, caches, runs and storage.
+"""ghm: manage GitHub repos, releases, tags, branches, packages, Actions storage and usage.
 
 Run `ghm` with no command to open the interactive console UI.
 Every delete command is a dry run unless you pass --yes.
@@ -9,23 +9,24 @@ from __future__ import annotations
 import calendar
 import fnmatch
 import json
-import re
-from datetime import datetime, timedelta, timezone
+import sys
+from datetime import datetime, timezone
 from itertools import islice
-from typing import Any, Callable, Iterable, Iterator, Optional
+from pathlib import Path
+from typing import Callable, Iterator, Optional
 
 import httpx
 import typer
-from rich import box
-from rich.console import Console
-from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
-from rich.table import Table
 
-from .api import PACKAGE_TYPES, GitHub, GitHubError
+from .api import GitHubError
+from .branches import br_app, plan_branches
+from .common import (  # noqa: F401  (tui imports some of these from here)
+    Column, JsonOpt, OlderOpt, Plan, RepoOpt, TypeOpt, YesOpt, apply, bar, console, cutoff, day, err, execute,
+    gh, human, preview, rel, repo_name, run_plan, scan, short, show, ts,
+)
 from .ghcr import Registry
-
-console = Console()
-err = Console(stderr=True)
+from .releases import plan_releases, plan_tags, rel_app, tag_app
+from .repos import repos_app
 
 app = typer.Typer(help=__doc__, add_completion=True)
 pkg_app = typer.Typer(no_args_is_help=True, help="GitHub Packages (ghcr, npm, maven, nuget, rubygems).")
@@ -36,8 +37,10 @@ app.add_typer(pkg_app, name="packages")
 app.add_typer(art_app, name="artifacts")
 app.add_typer(cache_app, name="caches")
 app.add_typer(runs_app, name="runs")
-
-_client: GitHub | None = None
+app.add_typer(repos_app, name="repos")
+app.add_typer(rel_app, name="releases")
+app.add_typer(tag_app, name="tags")
+app.add_typer(br_app, name="branches")
 
 
 @app.callback(invoke_without_command=True)
@@ -47,141 +50,6 @@ def root(ctx: typer.Context) -> None:
         from .tui import run
 
         run()
-
-
-def gh() -> GitHub:
-    global _client
-    if _client is None:
-        _client = GitHub()
-    return _client
-
-
-# --- shared options --------------------------------------------------------
-
-RepoOpt = typer.Option(None, "--repo", "-r", help="Only this repo (name or owner/name). Default: all your repos.")
-JsonOpt = typer.Option(False, "--json", help="Print raw JSON instead of a table.")
-YesOpt = typer.Option(False, "--yes", "-y", help="Actually delete. Without it, only show what would go.")
-OlderOpt = typer.Option(None, "--older-than", "-o", help="Age like 12h, 7d, 4w, 6m, 1y.")
-TypeOpt = typer.Option(None, "--type", "-t", help=f"Package type: {', '.join(PACKAGE_TYPES)}.")
-
-
-# --- formatting helpers ----------------------------------------------------
-
-def human(n: float | None) -> str:
-    if n is None:
-        return "-"
-    for unit in ("B", "KB", "MB", "GB"):
-        if abs(n) < 1024:
-            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
-        n /= 1024
-    return f"{n:.1f} TB"
-
-
-def ts(s: str | None) -> datetime | None:
-    return datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
-
-
-def day(s: str | None) -> str:
-    return s[:10] if s else "-"
-
-
-def rel(s: str | None) -> str:
-    t = ts(s)
-    if not t:
-        return "-"
-    d = (t - datetime.now(timezone.utc)).days
-    return f"in {d}d" if d >= 0 else f"{-d}d ago"
-
-
-AGE_RE = re.compile(r"^(\d+)\s*([hdwmy])$")
-AGE_UNITS = {"h": 1 / 24, "d": 1, "w": 7, "m": 30, "y": 365}
-
-
-def cutoff(age: str | None) -> datetime | None:
-    """'30d' -> the datetime 30 days ago."""
-    if not age:
-        return None
-    m = AGE_RE.match(age.strip().lower())
-    if not m:
-        raise typer.BadParameter(f"{age!r}: use a number plus h, d, w, m or y (e.g. 30d)")
-    return datetime.now(timezone.utc) - timedelta(days=int(m[1]) * AGE_UNITS[m[2]])
-
-
-def short(s: str, n: int = 60) -> str:
-    return s if len(s) <= n else s[: n - 1] + "…"
-
-
-def repo_name(full: str) -> str:
-    return full.split("/", 1)[1]
-
-
-def bar(value: float, maximum: float, width: int = 12) -> str:
-    filled = round(width * value / maximum) if maximum else 0
-    return "█" * filled + "[dim]" + "░" * (width - filled) + "[/]"
-
-
-Column = tuple[str, str, Optional[Callable[[Any], str]], str]  # key, header, fmt, justify
-
-
-def show(rows: list[dict], cols: list[Column], as_json: bool, title: str | None = None, caption: str | None = None) -> None:
-    if as_json:
-        print(json.dumps(rows, indent=2, default=str))
-        return
-    if not rows:
-        console.print("[dim]Nothing found.[/]")
-        return
-    t = Table(title=title, caption=caption, box=box.ROUNDED, header_style="bold", caption_justify="left")
-    for _, header, _, justify in cols:
-        t.add_column(header, justify=justify)  # type: ignore[arg-type]
-    for r in rows:
-        t.add_row(*[(fmt or str)(r.get(key)) if r.get(key) is not None else "-" for key, _, fmt, _ in cols])
-    console.print(t)
-
-
-def scan(repos: list[str], fn: Callable[[str], Iterable[dict]], what: str) -> list[dict]:
-    """Run fn on each repo, tagging rows with the repo; skip repos that error."""
-    rows: list[dict] = []
-    with err.status(f"Scanning {what}…") as status:
-        for i, repo in enumerate(repos, 1):
-            status.update(f"Scanning {what}… {i}/{len(repos)} [dim]{repo}[/]")
-            try:
-                rows.extend({"repo": repo, **row} for row in fn(repo))
-            except GitHubError as e:
-                err.print(f"[yellow]! {repo}: {e}[/]")
-    return rows
-
-
-def apply(
-    items: list[dict],
-    label: Callable[[dict], str],
-    delete: Callable[[dict], None],
-    yes: bool,
-    what: str,
-    size: Callable[[dict], int | None] | None = None,
-) -> None:
-    if not items:
-        console.print(f"[green]Nothing to delete.[/]")
-        return
-    total = sum((size(i) or 0) for i in items) if size else 0
-    freed = f" ({human(total)})" if total else ""
-    if not yes:
-        console.print(f"[bold]Would delete {len(items)} {what}{freed}:[/]")
-        for i in items:
-            console.print(f"  [red]✗[/] {label(i)}")
-        console.print("\n[yellow]Dry run — nothing deleted. Re-run with --yes to apply.[/]")
-        return
-    failed = 0
-    with Progress(TextColumn("Deleting"), BarColumn(), MofNCompleteColumn(), console=err) as p:
-        task = p.add_task("", total=len(items))
-        for i in items:
-            try:
-                delete(i)
-            except GitHubError as e:
-                failed += 1
-                err.print(f"[red]✗ {label(i)}: {e}[/]")
-            p.advance(task)
-    msg = f"[green]Deleted {len(items) - failed} {what}{freed if not failed else ''}.[/]"
-    console.print(msg + (f" [red]{failed} failed.[/]" if failed else ""))
 
 
 # --- usage -----------------------------------------------------------------
@@ -433,26 +301,17 @@ def packages_versions(
     )
 
 
-@pkg_app.command("prune")
-def packages_prune(
-    name: str,
-    package_type: Optional[str] = TypeOpt,
-    keep: int = typer.Option(0, "--keep", "-k", min=0, help="Always keep the N newest versions."),
-    untagged: bool = typer.Option(False, "--untagged", "-u", help="Only delete untagged container versions."),
-    older_than: Optional[str] = OlderOpt,
-    yes: bool = YesOpt,
-) -> None:
-    """Delete old package versions.
-
-    Platform manifests of tagged multi-arch images are protected, and the
-    last version is never deleted (use `packages delete` for that).
-    """
+def plan_package_versions(
+    pkg: dict, keep: int = 0, untagged: bool = False, older_than: str | None = None, quiet: bool = False,
+) -> Plan:
+    """Old versions of one package. Platform manifests of tagged multi-arch
+    images are protected, and the last version is never included."""
     if not (keep or untagged or older_than):
         raise typer.BadParameter("give at least one of --keep, --untagged, --older-than")
     before = cutoff(older_than)
-    pkg = gh().find_package(name, package_type)
-    ptype = pkg["package_type"]
-    with err.status("Inspecting versions…"):
+    name, ptype = pkg["name"], pkg["package_type"]
+    notes: list[str] = []
+    with err.status(f"Inspecting versions of {name}…"):
         versions = sorted(gh().package_versions(ptype, name), key=lambda v: v["created_at"], reverse=True)
         reg = _registry(pkg)
         doomed = [
@@ -473,11 +332,11 @@ def packages_prune(
                 still = [v for v in doomed if v["name"] not in needed]
                 if len(still) == len(doomed):
                     break
-                err.print(f"[dim]Protecting {len(doomed) - len(still)} platform manifest(s) of kept images.[/]")
+                notes.append(f"{name}: protecting {len(doomed) - len(still)} platform manifest(s) of kept images.")
                 doomed = still
         if doomed and len(doomed) == len(versions):
-            err.print("[yellow]! Keeping the newest version: GitHub can't delete a package's last "
-                      "version. Use `ghm packages delete` to remove the whole package.[/]")
+            notes.append(f"{name}: keeping the newest version: GitHub can't delete a package's last "
+                         "version. Use `ghm packages delete` to remove the whole package.")
             doomed = doomed[1:]
         for v in doomed:
             v["_size"] = _safe_size(reg, v["name"])
@@ -485,12 +344,49 @@ def packages_prune(
     def label(v: dict) -> str:
         tags = ", ".join(_tags(v)) or ("untagged" if ptype == "container" else "")
         ver = v["name"][:19] + "…" if ptype == "container" else v["name"]
-        return f"{ver}  {tags}  {day(v['created_at'])}  {human(v['_size']) if v['_size'] else ''}".rstrip()
+        prefix = f"{name}  " if quiet else ""
+        return f"{prefix}{ver}  {tags}  {day(v['created_at'])}  {human(v['_size']) if v['_size'] else ''}".rstrip()
 
-    kept = len(versions) - len(doomed)
-    console.print(f"[bold]{name}[/]: {len(versions)} version{'s' if len(versions) != 1 else ''}, keeping {kept}.")
-    apply(doomed, label, lambda v: gh().delete_package_version(ptype, name, v["id"]), yes,
-          "versions", size=lambda v: v["_size"])
+    if not quiet:
+        kept = len(versions) - len(doomed)
+        console.print(f"[bold]{name}[/]: {len(versions)} version{'s' if len(versions) != 1 else ''}, keeping {kept}.")
+    return Plan("versions", doomed, label, lambda v: gh().delete_package_version(ptype, name, v["id"]),
+                size=lambda v: v["_size"], notes=notes)
+
+
+@pkg_app.command("prune")
+def packages_prune(
+    name: str,
+    package_type: Optional[str] = TypeOpt,
+    keep: int = typer.Option(0, "--keep", "-k", min=0, help="Always keep the N newest versions."),
+    untagged: bool = typer.Option(False, "--untagged", "-u", help="Only delete untagged container versions."),
+    older_than: Optional[str] = OlderOpt,
+    yes: bool = YesOpt,
+) -> None:
+    """Delete old package versions.
+
+    Platform manifests of tagged multi-arch images are protected, and the
+    last version is never deleted (use `packages delete` for that).
+    """
+    if not (keep or untagged or older_than):
+        raise typer.BadParameter("give at least one of --keep, --untagged, --older-than")
+    run_plan(plan_package_versions(gh().find_package(name, package_type), keep, untagged, older_than), yes)
+
+
+def plan_packages(
+    match: str | None = None, package_type: str | None = None,
+    keep: int = 0, untagged: bool = False, older_than: str | None = None,
+) -> Plan:
+    """Old versions across every package (optionally matching a glob), for `ghm clean`."""
+    with err.status("Listing packages…"):
+        pkgs = [p for p in gh().packages(package_type) if not match or fnmatch.fnmatch(p["name"], match)]
+    plans = [plan_package_versions(p, keep, untagged, older_than, quiet=True) for p in pkgs]
+    by_id = {id(v): pl for pl in plans for v in pl.items}
+    return Plan(
+        "package versions", [v for pl in plans for v in pl.items],
+        lambda v: by_id[id(v)].label(v), lambda v: by_id[id(v)].delete(v),
+        size=lambda v: v["_size"], notes=[n for pl in plans for n in pl.notes],
+    )
 
 
 @pkg_app.command("delete")
@@ -530,16 +426,10 @@ def artifacts_list(
          caption=f"Total: {len(rows)} artifacts · {human(total)} across {len({a['repo'] for a in rows})} repos")
 
 
-@art_app.command("prune")
-def artifacts_prune(
-    repo: Optional[str] = RepoOpt,
-    older_than: Optional[str] = OlderOpt,
-    name: Optional[str] = typer.Option(None, "--name", "-n", help="Only artifacts matching this glob, e.g. 'build-*'."),
-    keep: int = typer.Option(0, "--keep", "-k", min=0, help="Keep the N newest artifacts of each name per repo."),
-    everything: bool = typer.Option(False, "--all", help="No filter: target every artifact."),
-    yes: bool = YesOpt,
-) -> None:
-    """Delete Actions artifacts."""
+def plan_artifacts(
+    repo: str | None = None, older_than: str | None = None, name: str | None = None,
+    keep: int = 0, everything: bool = False,
+) -> Plan:
     if not (older_than or name or keep or everything):
         raise typer.BadParameter("give a filter (--older-than, --name, --keep) or --all")
     before = cutoff(older_than)
@@ -556,8 +446,22 @@ def artifacts_prune(
         if before and ts(a["created_at"]) >= before:
             continue
         doomed.append(a)
-    apply(doomed, lambda a: f"{repo_name(a['repo'])}  {short(a['name'])}  {human(a['size_in_bytes'])}  {day(a['created_at'])}",
-          lambda a: gh().delete_artifact(a["repo"], a["id"]), yes, "artifacts", size=lambda a: a["size_in_bytes"])
+    return Plan("artifacts", doomed,
+                lambda a: f"{repo_name(a['repo'])}  {short(a['name'])}  {human(a['size_in_bytes'])}  {day(a['created_at'])}",
+                lambda a: gh().delete_artifact(a["repo"], a["id"]), size=lambda a: a["size_in_bytes"])
+
+
+@art_app.command("prune")
+def artifacts_prune(
+    repo: Optional[str] = RepoOpt,
+    older_than: Optional[str] = OlderOpt,
+    name: Optional[str] = typer.Option(None, "--name", "-n", help="Only artifacts matching this glob, e.g. 'build-*'."),
+    keep: int = typer.Option(0, "--keep", "-k", min=0, help="Keep the N newest artifacts of each name per repo."),
+    everything: bool = typer.Option(False, "--all", help="No filter: target every artifact."),
+    yes: bool = YesOpt,
+) -> None:
+    """Delete Actions artifacts."""
+    run_plan(plan_artifacts(repo, older_than, name, keep, everything), yes)
 
 
 # --- caches ----------------------------------------------------------------
@@ -580,6 +484,21 @@ def caches_list(repo: Optional[str] = RepoOpt, as_json: bool = JsonOpt) -> None:
     )
 
 
+def plan_caches(
+    repo: str | None = None, older_than: str | None = None, key: str | None = None, everything: bool = False,
+) -> Plan:
+    if not (older_than or key or everything):
+        raise typer.BadParameter("give a filter (--older-than, --key) or --all")
+    before = cutoff(older_than)
+    doomed = [
+        c for c in _caches(repo)
+        if (not key or fnmatch.fnmatch(c["key"], key)) and (not before or ts(c["last_accessed_at"]) < before)
+    ]
+    return Plan("caches", doomed,
+                lambda c: f"{repo_name(c['repo'])}  {short(c['key'])}  {human(c['size_in_bytes'])}  last used {rel(c['last_accessed_at'])}",
+                lambda c: gh().delete_cache(c["repo"], c["id"]), size=lambda c: c["size_in_bytes"])
+
+
 @cache_app.command("prune")
 def caches_prune(
     repo: Optional[str] = RepoOpt,
@@ -589,15 +508,7 @@ def caches_prune(
     yes: bool = YesOpt,
 ) -> None:
     """Delete Actions caches."""
-    if not (older_than or key or everything):
-        raise typer.BadParameter("give a filter (--older-than, --key) or --all")
-    before = cutoff(older_than)
-    doomed = [
-        c for c in _caches(repo)
-        if (not key or fnmatch.fnmatch(c["key"], key)) and (not before or ts(c["last_accessed_at"]) < before)
-    ]
-    apply(doomed, lambda c: f"{repo_name(c['repo'])}  {short(c['key'])}  {human(c['size_in_bytes'])}  last used {rel(c['last_accessed_at'])}",
-          lambda c: gh().delete_cache(c["repo"], c["id"]), yes, "caches", size=lambda c: c["size_in_bytes"])
+    run_plan(plan_caches(repo, older_than, key, everything), yes)
 
 
 # --- runs ------------------------------------------------------------------
@@ -636,12 +547,19 @@ def runs_prune(
     yes: bool = YesOpt,
 ) -> None:
     """Delete old workflow runs together with their logs and artifacts."""
+    run_plan(plan_runs(repo, older_than, conclusion), yes)
+
+
+def plan_runs(repo: str | None = None, older_than: str | None = None, conclusion: str | None = None) -> Plan:
+    if not older_than:
+        raise typer.BadParameter("runs need older_than")
     doomed = [
         r for r in _runs(repo, older_than, None)
         if r.get("status") == "completed" and (not conclusion or r.get("conclusion") == conclusion)
     ]
-    apply(doomed, lambda r: f"{repo_name(r['repo'])}  {r['name']} #{r['run_number']}  {r.get('conclusion')}  {day(r['created_at'])}",
-          lambda r: gh().delete_run(r["repo"], r["id"]), yes, "runs")
+    return Plan("runs", doomed,
+                lambda r: f"{repo_name(r['repo'])}  {r['name']} #{r['run_number']}  {r.get('conclusion')}  {day(r['created_at'])}",
+                lambda r: gh().delete_run(r["repo"], r["id"]))
 
 
 # --- top -------------------------------------------------------------------
@@ -685,6 +603,147 @@ def top(as_json: bool = JsonOpt) -> None:
         parts = [f"{k} {human(r[k])}" for k in ("artifacts", "caches", "package") if r.get(k)]
         console.print(f"{i:>2}. {r['name']:<28} {human(r['total']):>9}  {bar(r['total'], biggest)}  [dim]{' · '.join(parts)}[/]")
     console.print(f"\n[bold]Total:[/] {human(sum(r['total'] for r in items))}")
+
+
+# --- clean -----------------------------------------------------------------
+
+POLICY_FILE = Path.home() / ".config" / "githubman" / "policy.toml"
+
+EXAMPLE_POLICY = """\
+# ghm clean policy. Each section is optional; remove the ones you don't want.
+# The keys are the options of the matching `ghm <section> prune` command.
+# `ghm clean` always shows the plan first; `ghm clean --yes` runs it.
+
+[artifacts]
+older_than = "7d"
+
+[caches]
+older_than = "14d"          # not used for 14 days
+
+[runs]
+older_than = "90d"
+# conclusion = "failure"
+
+[packages]
+untagged = true             # untagged container versions ...
+older_than = "30d"          # ... older than 30 days
+# match = "my-image*"
+# keep = 5
+
+[releases]
+keep = 3                    # the 3 newest per repo ...
+keep_latest_per = "minor"   # ... and the newest of each 1.4.x line
+older_than = "180d"
+with_tags = true            # delete the tag along with the release
+# drafts = true
+# assets_only = true
+
+[tags]
+keep = 3
+keep_latest_per = "minor"
+older_than = "180d"         # tags with a release are skipped (see [releases])
+
+[branches]
+merged = true
+inactive = "30d"
+# match = "feature/*"
+"""
+
+# section -> (planner, {policy key: planner argument}); run in this order
+SECTIONS: dict[str, tuple[Callable[..., Plan], dict[str, str]]] = {
+    "artifacts": (plan_artifacts, {"older_than": "older_than", "name": "name", "keep": "keep", "all": "everything"}),
+    "caches": (plan_caches, {"older_than": "older_than", "key": "key", "all": "everything"}),
+    "runs": (plan_runs, {"older_than": "older_than", "conclusion": "conclusion"}),
+    "packages": (plan_packages, {"match": "match", "type": "package_type", "keep": "keep",
+                                 "untagged": "untagged", "older_than": "older_than"}),
+    "releases": (plan_releases, {k: k for k in ("keep", "keep_latest_per", "match", "older_than", "drafts",
+                                                "prereleases", "with_tags", "assets_only")} | {"all": "everything"}),
+    "tags": (plan_tags, {k: k for k in ("keep", "keep_latest_per", "match", "older_than", "with_releases")}
+             | {"all": "everything"}),
+    "branches": (plan_branches, {"merged": "merged", "inactive": "inactive", "match": "match"}),
+}
+
+
+def load_policy(path: Path) -> dict[str, dict]:
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+    try:
+        policy = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as e:
+        raise SystemExit(f"{path}: {e}")
+    for section, opts in policy.items():
+        if section not in SECTIONS:
+            raise SystemExit(f"{path}: unknown section [{section}]. Known: {', '.join(SECTIONS)}.")
+        if not isinstance(opts, dict):
+            raise SystemExit(f"{path}: [{section}] must be a table.")
+        if unknown := set(opts) - set(SECTIONS[section][1]):
+            raise SystemExit(f"{path}: unknown key(s) in [{section}]: {', '.join(sorted(unknown))}. "
+                             f"Known: {', '.join(SECTIONS[section][1])}.")
+    return policy
+
+
+@app.command()
+def clean(
+    policy_file: Path = typer.Option(POLICY_FILE, "--policy", help="Policy file to apply."),
+    repo: Optional[str] = RepoOpt,
+    only: Optional[list[str]] = typer.Option(None, "--only", help=f"Only these sections: {', '.join(SECTIONS)}."),
+    init: bool = typer.Option(False, "--init", help="Write an example policy file and exit."),
+    yes: bool = YesOpt,
+) -> None:
+    """Clean everything in one go, following a policy file.
+
+    Shows the whole plan first; nothing changes without --yes. Repos are
+    never archived or deleted by `clean`.
+    """
+    if init:
+        if policy_file.exists():
+            raise SystemExit(f"{policy_file} already exists; not overwriting.")
+        policy_file.parent.mkdir(parents=True, exist_ok=True)
+        policy_file.write_text(EXAMPLE_POLICY)
+        console.print(f"Wrote an example policy to [bold]{policy_file}[/]. Edit it, then run [bold]ghm clean[/].")
+        return
+    if not policy_file.is_file():
+        raise SystemExit(f"No policy file at {policy_file}. Create one with `ghm clean --init`.")
+    policy = load_policy(policy_file)
+    if only and (bad := set(only) - set(SECTIONS)):
+        raise typer.BadParameter(f"unknown section(s): {', '.join(sorted(bad))}")
+
+    plans: list[tuple[str, Plan]] = []
+    for section, (planner, keys) in SECTIONS.items():
+        if section not in policy or (only and section not in only):
+            continue
+        kwargs = {keys[k]: v for k, v in policy[section].items()}
+        if section != "packages":
+            kwargs["repo"] = repo
+        try:
+            plans.append((section, planner(**kwargs)))
+        except typer.BadParameter as e:
+            raise SystemExit(f"{policy_file}: [{section}]: {e}")
+    if not plans:
+        raise SystemExit("Nothing to do: the policy has none of the selected sections.")
+
+    for section, plan in plans:
+        console.rule(f"[bold]{section}")
+        preview(plan)
+    total_items = sum(len(p.items) for _, p in plans)
+    total_size = sum(p.total() for _, p in plans)
+    console.rule()
+    summary = ", ".join(f"{len(p.items)} {s}" for s, p in plans if p.items) or "nothing"
+    console.print(f"[bold]Plan:[/] {summary}" + (f" · frees about {human(total_size)}" if total_size else ""))
+    if not total_items:
+        return
+    if not yes:
+        console.print("\n[yellow]Dry run — nothing changed. Re-run with --yes to apply.[/]")
+        return
+    failed = 0
+    for section, plan in plans:
+        if plan.items:
+            console.print(f"[bold]{section}[/]")
+            failed += execute(plan)
+    if failed:
+        raise SystemExit(1)
 
 
 def main() -> None:

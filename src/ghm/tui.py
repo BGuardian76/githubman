@@ -1,7 +1,8 @@
 """Full-screen console UI, opened by running `ghm` with no command.
 
-Tabs: Usage, Packages, Artifacts, Caches, Runs. Lists load in background
-threads; deleting always goes through a confirmation dialog.
+Tabs: Usage, Packages, Artifacts, Caches, Runs, Repos, Releases, Tags,
+Branches. Lists load in background threads (the last four the first time
+you open them); deleting always goes through a confirmation dialog.
 """
 
 from __future__ import annotations
@@ -17,10 +18,14 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, DataTable, Footer, Header, Label, Static, TabbedContent, TabPane
+from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Static, TabbedContent, TabPane
 
+from . import branches as br
+from . import releases as rl
+from . import repos as rp
 from .api import GitHubError
-from .cli import UsageUnavailable, _tags, day, gh, human, rel, repo_name, short, usage_report
+from .cli import UsageUnavailable, _tags, usage_report
+from .common import day, gh, human, rel, repo_name, short
 from .ghcr import Registry
 
 MARK = "●"
@@ -39,10 +44,11 @@ class Confirm(ModalScreen[bool]):
     #buttons Button { margin-left: 2; }
     """
 
-    def __init__(self, title: str, lines: list[str]):
+    def __init__(self, title: str, lines: list[str], action: str = "Delete"):
         super().__init__()
         self.heading = title
         self.lines = lines
+        self.action = action
 
     def compose(self) -> ComposeResult:
         preview = self.lines[:12] + ([f"… and {len(self.lines) - 12} more"] if len(self.lines) > 12 else [])
@@ -50,7 +56,7 @@ class Confirm(ModalScreen[bool]):
             yield Label(Text(self.heading, style="bold"))
             yield Label(Text("\n".join(preview)))  # plain Text: names may contain [brackets]
             with Horizontal(id="buttons"):
-                yield Button("Delete (y)", variant="error", id="yes")
+                yield Button(f"{self.action} (y)", variant="error", id="yes")
                 yield Button("Cancel (n)", id="no")
 
     def on_mount(self) -> None:
@@ -63,12 +69,51 @@ class Confirm(ModalScreen[bool]):
         self.dismiss(value)
 
 
+class TypedConfirm(ModalScreen[bool]):
+    """Confirmation that needs a phrase typed in, for things that can't be undone."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = Confirm.DEFAULT_CSS.replace("Confirm {", "TypedConfirm {")
+
+    def __init__(self, title: str, lines: list[str], phrase: str):
+        super().__init__()
+        self.heading, self.lines, self.phrase = title, lines, phrase
+
+    def compose(self) -> ComposeResult:
+        preview = self.lines[:12] + ([f"… and {len(self.lines) - 12} more"] if len(self.lines) > 12 else [])
+        with Vertical(id="dialog"):
+            yield Label(Text(self.heading, style="bold"))
+            yield Label(Text("\n".join(preview)))
+            yield Label(Text.assemble("This can't be undone. Type ", (self.phrase, "bold"), " to confirm:"))
+            yield Input(placeholder=self.phrase)
+            with Horizontal(id="buttons"):
+                yield Button("Delete", variant="error", id="yes", disabled=True)
+                yield Button("Cancel (esc)", id="no")
+
+    def on_mount(self) -> None:
+        self.query_one(Input).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.query_one("#yes", Button).disabled = event.value.strip() != self.phrase
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.value.strip() == self.phrase:
+            self.dismiss(True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "yes")
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class ResourcePane(Vertical):
     """A table of deletable things: mark rows with space, delete with d."""
 
     COLUMNS: list[tuple[str, str]] = []  # (key, header)
     what = "items"
     loading_text = "Loading…"
+    lazy = False  # load on first activation instead of at startup
     hint = "space mark · a mark all · d delete · r refresh"
 
     BINDINGS = [
@@ -82,6 +127,7 @@ class ResourcePane(Vertical):
         super().__init__(**kwargs)
         self.items: dict[str, dict] = {}
         self.marked: set[str] = set()
+        self.started = False
 
     # --- what subclasses provide --------------------------------------
 
@@ -118,9 +164,17 @@ class ResourcePane(Vertical):
         t.add_column(" ", key="_mark", width=1)
         for key, header in self.COLUMNS:
             t.add_column(header, key=key)
-        self.action_reload()
+        if self.lazy:
+            self._set_summary("[dim]Opens when you switch to this tab.[/]")
+        else:
+            self.action_reload()
+
+    def ensure_loaded(self) -> None:
+        if not self.started:
+            self.action_reload()
 
     def action_reload(self) -> None:
+        self.started = True
         self.run_worker(self._load, thread=True, exclusive=True, group=f"load-{id(self)}")
 
     def _load(self) -> None:
@@ -180,9 +234,13 @@ class ResourcePane(Vertical):
             self._set_mark(k, on)
         self._update_summary()
 
-    def action_delete(self) -> None:
+    def selected(self) -> list[dict]:
+        """Marked rows, or the row under the cursor."""
         keys = list(self.marked) or ([k] if (k := self._cursor_key()) else [])
-        items = [self.items[k] for k in keys if k in self.items]
+        return [self.items[k] for k in keys if k in self.items]
+
+    def action_delete(self) -> None:
+        items = self.selected()
         if not items:
             return
         if reason := self.check_delete(items):
@@ -197,11 +255,11 @@ class ResourcePane(Vertical):
 
         self.app.push_screen(Confirm(title, [self.label(i) for i in items]), done)
 
-    def _delete(self, items: list[dict]) -> None:
+    def _delete(self, items: list[dict], fn: Callable[[dict], None] | None = None) -> None:
         ok, errors = 0, []
         for item in items:
             try:
-                self.delete_item(item)
+                (fn or self.delete_item)(item)
                 ok += 1
                 self.app.call_from_thread(self._drop, self.key(item))
             except (GitHubError, httpx.HTTPError) as e:
@@ -454,6 +512,227 @@ class VersionsScreen(Screen):
         self.dismiss(None)
 
 
+# --- repos, releases, tags, branches -----------------------------------------
+
+class ReposPane(ResourcePane):
+    COLUMNS = [("name", "Repo"), ("visibility", "Visibility"), ("flags", ""), ("size", "Size"), ("pushed", "Pushed"),
+               ("stars", "★"), ("issues", "Issues"), ("prs", "PRs"), ("releases", "Releases"), ("tags", "Tags"),
+               ("branches", "Branches")]
+    what = "repos"
+    lazy = True
+    loading_text = "Loading repos…"
+    hint = "x archive/unarchive · v private/public · d delete · space mark · r refresh"
+    BINDINGS = [Binding("x", "archive", "Archive"), Binding("v", "visibility", "Visibility")]
+
+    def fetch(self, progress):
+        return rp.repo_rows()
+
+    def key(self, r):
+        return r["full"]
+
+    def cells(self, r):
+        vis = Text(r["visibility"], style="yellow" if r["visibility"] == "public" else "")
+        num = lambda n: Text(str(n or ""), justify="right")
+        return [r["name"], vis, Text(rp.flags(r), style="dim"), Text(human(r["size"]), justify="right"),
+                day(r["pushed"]), num(r["stars"]), num(r["issues"]), num(r["prs"]), num(r["releases"]),
+                num(r["tags"]), num(r["branches"])]
+
+    def label(self, r):
+        return rp.repo_label(r)
+
+    def item_size(self, r):
+        return r["size"]
+
+    def delete_item(self, r):
+        gh().delete_repo(r["full"])
+
+    def check_delete(self, items):
+        if gh().scopes is not None and "delete_repo" not in gh().scopes:
+            return f"Your token lacks the delete_repo scope. {rp.DELETE_SCOPE_HINT}"
+        return None
+
+    def action_delete(self) -> None:
+        items = self.selected()
+        if not items:
+            return
+        if reason := self.check_delete(items):
+            self.notify(reason, severity="error", timeout=10)
+            return
+        phrase = items[0]["name"] if len(items) == 1 else f"delete {len(items)} repos"
+
+        def done(ok: bool | None) -> None:
+            if ok:
+                self.run_worker(lambda: self._delete(items), thread=True, group="delete")
+
+        self.app.push_screen(TypedConfirm(f"Delete {len(items)} repo(s) for good?", [self.label(i) for i in items],
+                                          phrase), done)
+
+    def _change(self, items: list[dict], title: str, action: str, fn: Callable[[dict], None]) -> None:
+        def done(ok: bool | None) -> None:
+            if ok:
+                self.run_worker(lambda: self._apply_change(items, fn), thread=True, group="delete")
+
+        self.app.push_screen(Confirm(title, [self.label(i) for i in items], action=action), done)
+
+    def _apply_change(self, items: list[dict], fn: Callable[[dict], None]) -> None:
+        errors = []
+        for item in items:
+            try:
+                fn(item)
+            except (GitHubError, httpx.HTTPError) as e:
+                errors.append(f"{item['name']}: {e}")
+        msg = f"Updated {len(items) - len(errors)} repos." + (f" {len(errors)} failed: {errors[0]}" if errors else "")
+        self.app.call_from_thread(self.notify, msg, severity="error" if errors else "information", timeout=8)
+        self.app.call_from_thread(self.action_reload)
+
+    def action_archive(self) -> None:
+        items = self.selected()
+        if not items:
+            return
+        states = {r["archived"] for r in items}
+        if len(states) > 1:
+            self.notify("Mark only archived or only active repos.", severity="error")
+            return
+        archive = not states.pop()
+        verb = "Archive" if archive else "Unarchive"
+        self._change(items, f"{verb} {len(items)} repo(s)?" + (" They become read-only." if archive else ""),
+                     verb, lambda r: gh().set_archived(r["full"], archive))
+
+    def action_visibility(self) -> None:
+        items = self.selected()
+        if not items:
+            return
+        states = {r["visibility"] for r in items}
+        if len(states) > 1:
+            self.notify("Mark only private or only public repos.", severity="error")
+            return
+        target = "public" if states.pop() == "private" else "private"
+        warn = " Everyone will see all their code and history." if target == "public" else ""
+        self._change(items, f"Make {len(items)} repo(s) {target}?{warn}", f"Make {target}",
+                     lambda r: gh().set_visibility(r["full"], target))
+
+
+class ReleasesPane(ResourcePane):
+    COLUMNS = [("repo", "Repo"), ("tag", "Tag"), ("name", "Name"), ("kind", "Kind"), ("assets", "Assets"),
+               ("size", "Size"), ("published", "Published")]
+    what = "releases"
+    lazy = True
+    loading_text = "Loading releases…"
+    hint = "d delete · D delete with tag · space mark · r refresh"
+    BINDINGS = [Binding("D", "delete_with_tag", "Delete + tag")]
+
+    def fetch(self, progress):
+        rows = each_repo(progress, rl._release_rows, "releases")
+        return sorted(rows, key=lambda r: (r["repo"], r["date"] or ""), reverse=True)
+
+    def key(self, r):
+        return f"{r['repo']}:{r['id']}"
+
+    def cells(self, r):
+        k = rl.kind(r)
+        tag = Text(r["tag_name"]) if r["tag_exists"] or r["draft"] else Text.assemble(r["tag_name"], (" tag missing", "red"))
+        return [repo_name(r["repo"]), tag, short(r.get("name") or "", 40),
+                Text(k, style={"latest": "green", "draft": "yellow", "pre": "cyan"}.get(k, "")),
+                Text(str(r["asset_count"] or ""), justify="right"),
+                Text(human(r["asset_size"]) if r["asset_count"] else "", justify="right"), day(r["date"])]
+
+    def label(self, r):
+        return f"{repo_name(r['repo'])}  {r['tag_name']}  {day(r['date'])}  {rl.kind(r)}".rstrip()
+
+    def item_size(self, r):
+        return r["asset_size"]
+
+    def delete_item(self, r):
+        gh().delete_release(r["repo"], r["id"])
+
+    def action_delete_with_tag(self) -> None:
+        items = self.selected()
+        if not items:
+            return
+
+        def delete_both(r: dict) -> None:
+            gh().delete_release(r["repo"], r["id"])
+            if r["tag_exists"]:
+                gh().delete_tag(r["repo"], r["tag_name"])
+
+        def done(ok: bool | None) -> None:
+            if ok:
+                self.run_worker(lambda: self._delete(items, delete_both), thread=True, group="delete")
+                self.app.query_one(TagsPane).started = False  # its rows are stale now
+
+        self.app.push_screen(Confirm(f"Delete {len(items)} release(s) and their git tags?",
+                                     [self.label(i) + "  + tag" for i in items]), done)
+
+
+class TagsPane(ResourcePane):
+    COLUMNS = [("repo", "Repo"), ("name", "Tag"), ("date", "Date"), ("commit", "Commit"), ("release", "Release")]
+    what = "tags"
+    lazy = True
+    loading_text = "Loading tags…"
+
+    def fetch(self, progress):
+        rows = each_repo(progress, rl._tag_rows, "tags")
+        return sorted(rows, key=lambda t: (t["repo"], t["date"] or ""), reverse=True)
+
+    def key(self, t):
+        return f"{t['repo']}:{t['name']}"
+
+    def cells(self, t):
+        r = t["release"]
+        release = "" if r is None else Text((r["name"] or "(unnamed)") + (" (draft)" if r["draft"] else ""), style="green")
+        return [repo_name(t["repo"]), t["name"], day(t["date"]), (t["sha"] or "")[:7], release]
+
+    def label(self, t):
+        return f"{repo_name(t['repo'])}  {t['name']}  {day(t['date'])}"
+
+    def check_delete(self, items):
+        if n := sum(1 for t in items if t["release"]):
+            return f"{n} marked tag(s) have a release. Delete those from the Releases tab with D (release + tag)."
+        return None
+
+    def delete_item(self, t):
+        gh().delete_tag(t["repo"], t["name"])
+
+
+class BranchesPane(ResourcePane):
+    COLUMNS = [("repo", "Repo"), ("name", "Branch"), ("date", "Last commit"), ("author", "Author"),
+               ("state", "State"), ("pr", "PR"), ("kept", "Kept")]
+    what = "branches"
+    lazy = True
+    loading_text = "Loading branches…"
+
+    def fetch(self, progress):
+        rows = [b for b in each_repo(progress, br._branch_rows, "branches") if not b["archived"]]
+        return sorted(rows, key=lambda b: (b["repo"], not b["default"], b["date"] or ""))
+
+    def key(self, b):
+        return f"{b['repo']}:{b['name']}"
+
+    def cells(self, b):
+        if b["default"]:
+            state = Text("default", style="dim")
+        elif b["merged"]:
+            state = Text("merged", style="green")
+        else:
+            n = b["unique_commits"]
+            state = Text("?" if n is None else f"{n} unique commit{'s' if n != 1 else ''}")
+        pr = f"#{b['open_pr']} open" if b["open_pr"] else f"#{b['merged_pr']} merged" if b["merged_pr"] else ""
+        kept = b["keep_reason"] if b["keep_reason"] and not b["open_pr"] and not b["default"] else ""
+        return [repo_name(b["repo"]), b["name"], day(b["date"]), b["author"], state, pr, Text(kept, style="dim")]
+
+    def label(self, b):
+        return br.branch_label(b)
+
+    def check_delete(self, items):
+        if blocked := [b for b in items if b["keep_reason"]]:
+            b = blocked[0]
+            return f"Can't delete {b['name']} in {repo_name(b['repo'])}: {b['keep_reason']}."
+        return None
+
+    def delete_item(self, b):
+        gh().delete_branch(b["repo"], b["name"])
+
+
 class UsagePane(Vertical):
     BINDINGS = [
         Binding("b", "cycle_by", "Group by"),
@@ -536,6 +815,10 @@ class GhmApp(App):
         Binding("3", "tab('artifacts')", "Artifacts", show=False),
         Binding("4", "tab('caches')", "Caches", show=False),
         Binding("5", "tab('runs')", "Runs", show=False),
+        Binding("6", "tab('repos')", "Repos", show=False),
+        Binding("7", "tab('releases')", "Releases", show=False),
+        Binding("8", "tab('tags')", "Tags", show=False),
+        Binding("9", "tab('branches')", "Branches", show=False),
     ]
 
     def compose(self) -> ComposeResult:
@@ -551,6 +834,14 @@ class GhmApp(App):
                 yield CachesPane()
             with TabPane("5 Runs", id="runs"):
                 yield RunsPane()
+            with TabPane("6 Repos", id="repos"):
+                yield ReposPane()
+            with TabPane("7 Releases", id="releases"):
+                yield ReleasesPane()
+            with TabPane("8 Tags", id="tags"):
+                yield TagsPane()
+            with TabPane("9 Branches", id="branches"):
+                yield BranchesPane()
         yield Footer()
 
     def on_mount(self) -> None:
@@ -570,7 +861,10 @@ class GhmApp(App):
 
     def _focus_table(self, tab: str | None) -> None:
         if tab:
-            self.query_one(f"#{tab}", TabPane).query_one(DataTable).focus()
+            pane = self.query_one(f"#{tab}", TabPane)
+            pane.query_one(DataTable).focus()
+            for rp_ in pane.query(ResourcePane):
+                rp_.ensure_loaded()
 
 
 def run() -> None:
