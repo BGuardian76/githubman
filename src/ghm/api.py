@@ -22,6 +22,15 @@ class GitHubError(Exception):
         self.status = status
 
 
+def token_source() -> str:
+    """Where find_token() gets the token from, for display."""
+    if os.environ.get("GHM_TOKEN"):
+        return "GHM_TOKEN environment variable"
+    if TOKEN_FILE.is_file():
+        return str(TOKEN_FILE).replace(str(Path.home()), "~", 1)
+    return "gh auth token (GitHub CLI login)"
+
+
 def find_token() -> str:
     """GHM_TOKEN env > ~/.config/githubman/token > `gh auth token`."""
     if tok := os.environ.get("GHM_TOKEN"):

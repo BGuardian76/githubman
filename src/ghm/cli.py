@@ -43,8 +43,20 @@ app.add_typer(tag_app, name="tags")
 app.add_typer(br_app, name="branches")
 
 
+def _print_version(value: bool) -> None:
+    if value:
+        from . import __version__
+
+        print(f"ghm {__version__}")
+        raise typer.Exit()
+
+
 @app.callback(invoke_without_command=True)
-def root(ctx: typer.Context) -> None:
+def root(
+    ctx: typer.Context,
+    version: bool = typer.Option(False, "--version", "-V", callback=_print_version, is_eager=True,
+                                 help="Show the version and exit."),
+) -> None:
     """Run without a command to open the interactive console UI."""
     if ctx.invoked_subcommand is None:
         from .tui import run
@@ -563,6 +575,22 @@ def plan_runs(repo: str | None = None, older_than: str | None = None, conclusion
 
 
 # --- top -------------------------------------------------------------------
+
+@app.command()
+def about(
+    offline: bool = typer.Option(False, "--offline", help="Don't contact GitHub for the account details."),
+    as_json: bool = JsonOpt,
+) -> None:
+    """Version, platform, libraries and the GitHub account in use."""
+    from .about import about_info, about_lines
+
+    info = about_info(with_account=not offline)
+    if as_json:
+        print(json.dumps(info, indent=2))
+        return
+    for line in about_lines(info):
+        console.print(line, highlight=False)
+
 
 @app.command()
 def top(as_json: bool = JsonOpt) -> None:

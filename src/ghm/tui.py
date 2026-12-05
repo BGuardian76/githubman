@@ -70,6 +70,44 @@ class Confirm(ModalScreen[bool]):
         self.dismiss(value)
 
 
+class AboutDialog(ModalScreen[None]):
+    """Version, libraries and account. Any of esc, enter, q, ? closes it."""
+
+    BINDINGS = [Binding("escape,enter,q,question_mark,i", "close", "Close")]
+    DEFAULT_CSS = """
+    AboutDialog { align: center middle; }
+    #about { width: 72; max-width: 95%; height: auto; max-height: 90%; padding: 1 3;
+             border: thick $accent; background: $surface; }
+    #about-body { width: 100%; }
+    #about-buttons { height: auto; align-horizontal: right; margin-top: 1; }
+    """
+
+    def compose(self) -> ComposeResult:
+        from .about import about_info, about_lines
+
+        info = about_info(with_account=False)  # account details fill in from a thread
+        with Vertical(id="about"):
+            yield Static(Text.from_markup("\n".join(about_lines(info))), id="about-body")  # Rich markup
+            with Horizontal(id="about-buttons"):
+                yield Button("Close", id="close", variant="primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#close", Button).focus()
+        self.run_worker(self._load_account, thread=True)
+
+    def _load_account(self) -> None:
+        from .about import about_info, about_lines
+
+        lines = about_lines(about_info(with_account=True))
+        self.app.call_from_thread(self.query_one("#about-body", Static).update, Text.from_markup("\n".join(lines)))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(None)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class TypedConfirm(ModalScreen[bool]):
     """Confirmation that needs a phrase typed in, for things that can't be undone."""
 
@@ -883,6 +921,7 @@ class GhmApp(App):
     """
     BINDINGS = [
         Binding("q", "quit", "Quit"),
+        Binding("question_mark,i", "about", "About"),
         Binding("1", "tab('usage')", "Usage", show=False),
         Binding("2", "tab('packages')", "Packages", show=False),
         Binding("3", "tab('artifacts')", "Artifacts", show=False),
@@ -924,6 +963,10 @@ class GhmApp(App):
     def _who(self) -> None:
         login = gh().login
         self.call_from_thread(setattr, self, "sub_title", login)
+
+    def action_about(self) -> None:
+        if not isinstance(self.screen, AboutDialog):
+            self.push_screen(AboutDialog())
 
     def action_tab(self, tab: str) -> None:
         self.query_one(TabbedContent).active = tab

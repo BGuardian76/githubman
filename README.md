@@ -61,6 +61,7 @@ opens one repo with the same tabs limited to it, which load much faster.
 | `b`, `[` `]`     | (Usage) group by repo/day/sku, previous/next month  |
 | `x` / `v`        | (Repos) archive/unarchive, make private/public      |
 | `D`              | (Releases) delete the release and its git tag       |
+| `?` / `i`        | about: version, libraries, signed-in account        |
 | `q`              | quit                                                |
 
 The same safety rules apply as in the CLI: no deleting a package's last
@@ -75,6 +76,8 @@ ghm usage                                   # minutes, storage, cost this month
 ghm usage --year 2026 --month 9
 
 ghm top                                     # biggest storage users
+ghm about                                   # version, libraries, account and token scopes
+ghm --version
 
 ghm packages list                           # all packages, with ghcr.io image sizes
 ghm packages versions pullemup-test
