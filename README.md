@@ -46,7 +46,8 @@ the `gh` login or a classic token.
 
 Run `ghm` with no command to open a full-screen console UI with tabs for
 Usage, Packages, Artifacts, Caches, Runs, Repos, Releases, Tags and Branches.
-The last four load the first time you open them.
+The last four load the first time you open them. On the Repos tab, `enter`
+opens one repo with the same tabs limited to it, which load much faster.
 
 | Key              | Action                                              |
 |------------------|-----------------------------------------------------|
@@ -56,6 +57,7 @@ The last four load the first time you open them.
 | `d`              | delete marked rows (or the current one), with confirmation |
 | `r`              | refresh                                             |
 | `enter`          | (Packages) open the package's versions; `esc` back  |
+| `enter`          | (Repos) open the repo: its releases, tags, branches, artifacts, caches, runs and packages; `1`–`7` switch, `esc` back |
 | `b`, `[` `]`     | (Usage) group by repo/day/sku, previous/next month  |
 | `x` / `v`        | (Repos) archive/unarchive, make private/public      |
 | `D`              | (Releases) delete the release and its git tag       |

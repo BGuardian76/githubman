@@ -3,6 +3,7 @@
 Tabs: Usage, Packages, Artifacts, Caches, Runs, Repos, Releases, Tags,
 Branches. Lists load in background threads (the last four the first time
 you open them); deleting always goes through a confirmation dialog.
+Enter on a repo opens RepoScreen: the per-repo tabs limited to that repo.
 """
 
 from __future__ import annotations
@@ -123,8 +124,9 @@ class ResourcePane(Vertical):
         Binding("r", "reload", "Refresh"),
     ]
 
-    def __init__(self, **kwargs) -> None:
+    def __init__(self, repo: str | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
+        self.repo = repo  # "owner/name": show only this repo
         self.items: dict[str, dict] = {}
         self.marked: set[str] = set()
         self.started = False
@@ -162,8 +164,11 @@ class ResourcePane(Vertical):
     def on_mount(self) -> None:
         t = self.query_one(DataTable)
         t.add_column(" ", key="_mark", width=1)
-        for key, header in self.COLUMNS:
-            t.add_column(header, key=key)
+        # a pane scoped to one repo doesn't need a Repo column
+        self._hidden = [i for i, (key, _) in enumerate(self.COLUMNS) if self.repo and key == "repo"]
+        for i, (key, header) in enumerate(self.COLUMNS):
+            if i not in self._hidden:
+                t.add_column(header, key=key)
         if self.lazy:
             self._set_summary("[dim]Opens when you switch to this tab.[/]")
         else:
@@ -193,7 +198,8 @@ class ResourcePane(Vertical):
         self.items = {self.key(i): i for i in items}
         self.marked &= set(self.items)
         for k, item in self.items.items():
-            cells = [c if isinstance(c, Text) else Text("-" if c is None else str(c)) for c in self.cells(item)]
+            cells = [c if isinstance(c, Text) else Text("-" if c is None else str(c))
+                     for i, c in enumerate(self.cells(item)) if i not in self._hidden]
             t.add_row(MARK if k in self.marked else "", *cells, key=k)
         self._update_summary()
 
@@ -280,8 +286,9 @@ class ResourcePane(Vertical):
         pass
 
 
-def each_repo(progress: Callable[[str], None], fn: Callable[[str], Iterable[dict]], what: str) -> list[dict]:
-    repos = gh().resolve_repos(None)
+def each_repo(progress: Callable[[str], None], fn: Callable[[str], Iterable[dict]], what: str,
+              repo: str | None = None) -> list[dict]:
+    repos = [repo] if repo else gh().resolve_repos(None)
     rows: list[dict] = []
     for i, repo in enumerate(repos, 1):
         progress(f"Loading {what}… {i}/{len(repos)} [dim]{repo_name(repo)}[/]")
@@ -299,7 +306,7 @@ class ArtifactsPane(ResourcePane):
     what = "artifacts"
 
     def fetch(self, progress):
-        rows = [a for a in each_repo(progress, gh().artifacts, "artifacts") if not a.get("expired")]
+        rows = [a for a in each_repo(progress, gh().artifacts, "artifacts", self.repo) if not a.get("expired")]
         return sorted(rows, key=lambda a: -a["size_in_bytes"])
 
     def key(self, a):
@@ -324,7 +331,7 @@ class CachesPane(ResourcePane):
     what = "caches"
 
     def fetch(self, progress):
-        return sorted(each_repo(progress, gh().caches, "caches"), key=lambda c: -c["size_in_bytes"])
+        return sorted(each_repo(progress, gh().caches, "caches", self.repo), key=lambda c: -c["size_in_bytes"])
 
     def key(self, c):
         return f"{c['repo']}:{c['id']}"
@@ -351,7 +358,7 @@ class RunsPane(ResourcePane):
     loading_text = f"Loading the newest {PER_REPO} runs per repo…"
 
     def fetch(self, progress):
-        rows = each_repo(progress, lambda r: islice(gh().runs(r), self.PER_REPO), "runs")
+        rows = each_repo(progress, lambda r: islice(gh().runs(r), self.PER_REPO), "runs", self.repo)
         return sorted(rows, key=lambda r: r["created_at"], reverse=True)
 
     def key(self, r):
@@ -391,6 +398,8 @@ class PackagesPane(ResourcePane):
     def fetch(self, progress):
         rows = []
         for p in gh().packages():
+            if self.repo and (p.get("repository") or {}).get("full_name") != self.repo:
+                continue
             progress(f"Loading packages… [dim]{p['name']}[/]")
             versions = gh().package_versions(p["package_type"], p["name"])
             p = {**p, "_versions": len(versions), "_size": None}
@@ -521,11 +530,17 @@ class ReposPane(ResourcePane):
     what = "repos"
     lazy = True
     loading_text = "Loading repos…"
-    hint = "x archive/unarchive · v private/public · d delete · space mark · r refresh"
+    hint = "enter open · x archive/unarchive · v private/public · d delete · space mark · r refresh"
     BINDINGS = [Binding("x", "archive", "Archive"), Binding("v", "visibility", "Visibility")]
 
     def fetch(self, progress):
         return rp.repo_rows()
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        event.stop()
+        if (k := self._cursor_key()) and k in self.items:
+            # counts may change inside, so refresh on the way back
+            self.app.push_screen(RepoScreen(self.items[k]), lambda _: self.action_reload())
 
     def key(self, r):
         return r["full"]
@@ -622,7 +637,7 @@ class ReleasesPane(ResourcePane):
     BINDINGS = [Binding("D", "delete_with_tag", "Delete + tag")]
 
     def fetch(self, progress):
-        rows = each_repo(progress, rl._release_rows, "releases")
+        rows = each_repo(progress, rl._release_rows, "releases", self.repo)
         return sorted(rows, key=lambda r: (r["repo"], r["date"] or ""), reverse=True)
 
     def key(self, r):
@@ -658,7 +673,8 @@ class ReleasesPane(ResourcePane):
         def done(ok: bool | None) -> None:
             if ok:
                 self.run_worker(lambda: self._delete(items, delete_both), thread=True, group="delete")
-                self.app.query_one(TagsPane).started = False  # its rows are stale now
+                for tags in self.screen.query(TagsPane):
+                    tags.started = False  # its rows are stale now
 
         self.app.push_screen(Confirm(f"Delete {len(items)} release(s) and their git tags?",
                                      [self.label(i) + "  + tag" for i in items]), done)
@@ -671,7 +687,7 @@ class TagsPane(ResourcePane):
     loading_text = "Loading tags…"
 
     def fetch(self, progress):
-        rows = each_repo(progress, rl._tag_rows, "tags")
+        rows = each_repo(progress, rl._tag_rows, "tags", self.repo)
         return sorted(rows, key=lambda t: (t["repo"], t["date"] or ""), reverse=True)
 
     def key(self, t):
@@ -702,7 +718,7 @@ class BranchesPane(ResourcePane):
     loading_text = "Loading branches…"
 
     def fetch(self, progress):
-        rows = [b for b in each_repo(progress, br._branch_rows, "branches") if not b["archived"]]
+        rows = [b for b in each_repo(progress, br._branch_rows, "branches", self.repo) if not b["archived"]]
         return sorted(rows, key=lambda b: (b["repo"], not b["default"], b["date"] or ""))
 
     def key(self, b):
@@ -731,6 +747,63 @@ class BranchesPane(ResourcePane):
 
     def delete_item(self, b):
         gh().delete_branch(b["repo"], b["name"])
+
+
+class RepoScreen(Screen):
+    """One repo: its releases, tags, branches, Actions storage and packages."""
+
+    TABS = [("releases", "Releases", ReleasesPane), ("tags", "Tags", TagsPane), ("branches", "Branches", BranchesPane),
+            ("artifacts", "Artifacts", ArtifactsPane), ("caches", "Caches", CachesPane), ("runs", "Runs", RunsPane),
+            ("packages", "Packages", PackagesPane)]
+    BINDINGS = [Binding("escape,backspace", "back", "Back")] + [
+        # 1-9 here switch the tabs of this screen, not the main ones
+        Binding(str(i), f"tab({i})", show=False) for i in range(1, 10)
+    ]
+
+    def __init__(self, repo: dict) -> None:
+        super().__init__()
+        self.repo = repo
+
+    def compose(self) -> ComposeResult:
+        r = self.repo
+        bits = [r["visibility"], human(r["size"]), f"default {r['default'] or '-'}", f"pushed {day(r['pushed'])}"]
+        if f := rp.flags(r):
+            bits.append(f)
+        warn = "   [yellow]archived: read-only, deleting will fail[/]" if r["archived"] else ""
+        yield Header()
+        yield Static(f" [b]{r['name']}[/] · " + " · ".join(bits) + warn + "   [dim]esc back · 1-7 tabs[/]",
+                     classes="crumb")
+        with TabbedContent(initial="r-releases"):
+            for i, (tab_id, title, cls) in enumerate(self.TABS, 1):
+                with TabPane(f"{i} {title}", id=f"r-{tab_id}"):
+                    pane = cls(repo=r["full"])
+                    pane.lazy = True  # load each tab only when opened
+                    yield pane
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self._activate("r-releases")
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        event.stop()  # keep the main screen's handler out of it
+        self._activate(event.pane.id)
+
+    def _activate(self, tab_id: str | None) -> None:
+        if not tab_id:
+            return
+        pane = self.query_one(f"#{tab_id}", TabPane)
+        pane.query_one(DataTable).focus()
+        for rp_ in pane.query(ResourcePane):
+            rp_.ensure_loaded()
+
+    def action_tab(self, n: int) -> None:
+        if 1 <= n <= len(self.TABS):
+            tab_id = f"r-{self.TABS[n - 1][0]}"
+            self.query_one(TabbedContent).active = tab_id
+            self._activate(tab_id)
+
+    def action_back(self) -> None:
+        self.dismiss(None)
 
 
 class UsagePane(Vertical):
